@@ -1,0 +1,5 @@
+build*/
+dist/
+python-runtime/
+.DS_Store
+vendor/boost-full/

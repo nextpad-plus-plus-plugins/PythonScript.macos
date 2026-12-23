@@ -14,9 +14,9 @@ private:
 	HWND m_hScintilla;
 
 
-	std::wstring getFilename();
+	tstring getFilename();
 
-	std::wstring getTopicUrl();
+	tstring getTopicUrl();
 };
 
 #endif

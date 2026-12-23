@@ -12,7 +12,10 @@ public:
 	static bool isInCallback() { return s_depth.getDepth() != 0; }
 
 private:
-    static DepthCounter s_depth;
+    // macOS: thread_local — a callback runs either on the main thread (host
+    // notifications) or on the script thread (synthesized save-point
+    // notifications); "am I inside a callback" is a per-thread question.
+    static thread_local DepthCounter s_depth;
 };
 
 }

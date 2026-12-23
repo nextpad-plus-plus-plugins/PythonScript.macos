@@ -128,21 +128,49 @@ extern "C" {
     int      nppMacCreateDirectoryTree(const char *path);  // mkdir -p; 1 on success
 }
 
-#define SendMessage(h, m, w, l)  nppMacSendMessage((uintptr_t)(h), (uint32_t)(m), (uintptr_t)(w), (intptr_t)(l))
-#define SendMessageW SendMessage
-#define SendMessageA SendMessage
+// NOTE: the SendMessage macro is defined AFTER the PluginInterface include
+// below — the host header defines (and our Notepad_plus_msgs.h shim undefs)
+// its own version first.
 
-#define MB_OK           0x0000u
-#define MB_OKCANCEL     0x0001u
-#define MB_YESNO        0x0004u
-#define MB_ICONERROR    0x0010u
-#define MB_ICONWARNING  0x0030u
-#define MB_ICONINFORMATION 0x0040u
-#define MB_SETFOREGROUND 0u
-#define IDOK     1
-#define IDCANCEL 2
-#define IDYES    6
-#define IDNO     7
+// MessageBox flags/results (Windows values — exposed to Python via the
+// MESSAGEBOXFLAGS enum, so the numbers must match Windows exactly).
+#define MB_OK                0x0000u
+#define MB_OKCANCEL          0x0001u
+#define MB_ABORTRETRYIGNORE  0x0002u
+#define MB_YESNOCANCEL       0x0003u
+#define MB_YESNO             0x0004u
+#define MB_RETRYCANCEL       0x0005u
+#define MB_CANCELTRYCONTINUE 0x0006u
+#define MB_ICONHAND          0x0010u
+#define MB_ICONERROR         0x0010u
+#define MB_ICONSTOP          0x0010u
+#define MB_ICONQUESTION      0x0020u
+#define MB_ICONEXCLAMATION   0x0030u
+#define MB_ICONWARNING       0x0030u
+#define MB_ICONASTERISK      0x0040u
+#define MB_ICONINFORMATION   0x0040u
+#define MB_DEFBUTTON1        0x0000u
+#define MB_DEFBUTTON2        0x0100u
+#define MB_DEFBUTTON3        0x0200u
+#define MB_DEFBUTTON4        0x0300u
+#define MB_APPLMODAL         0x0000u
+#define MB_SYSTEMMODAL       0x1000u
+#define MB_TASKMODAL         0x2000u
+#define MB_SETFOREGROUND     0x10000u
+#define MB_TOPMOST           0x40000u
+#define MB_RIGHT             0x80000u
+#define MB_RTLREADING        0x100000u
+#define IDOK       1
+#define IDCANCEL   2
+#define IDABORT    3
+#define IDRETRY    4
+#define IDIGNORE   5
+#define IDYES      6
+#define IDNO       7
+#define IDCLOSE    8
+#define IDHELP     9
+#define IDTRYAGAIN 10
+#define IDCONTINUE 11
 #define MessageBox(hwnd, text, caption, flags) nppMacMessageBox((text), (caption), (flags))
 #define MessageBoxA MessageBox
 #define MessageBoxW MessageBox
@@ -165,14 +193,48 @@ static inline int CreateDirectory(const char *path, void * /*sa*/)
 #define VK_CONTROL  0x11
 #define VK_MENU     0x12
 
-// Event shims (used by RunScriptArgs completedEvent and the console).
+// Event/mutex shims (RunScriptArgs completedEvent, console, callback mutex).
+extern "C" {
+    HANDLE nppMacCreateMutex(void);
+    void   nppMacReleaseMutex(HANDLE h);
+    void   nppMacRequestUserAttention(void);
+}
 #define CreateEvent(sa, manual, initial, name) nppMacCreateEvent((manual), (initial))
 #define SetEvent(h)        nppMacSetEvent(h)
 #define ResetEvent(h)      nppMacResetEvent(h)
 #define CloseHandle(h)     nppMacCloseEvent(h)
 #define WaitForSingleObject(h, t) nppMacWaitEvent((h), (t))
+#define WaitForSingleObjectEx(h, t, alertable) nppMacWaitEvent((h), (t))
+#define CreateMutex(sa, initialOwner, name) nppMacCreateMutex()
+#define ReleaseMutex(h)    nppMacReleaseMutex(h)
 #define WAIT_OBJECT_0 0u
 #define WAIT_TIMEOUT  0x102u
+
+#define HIWORD(l) ((WORD)((((uintptr_t)(l)) >> 16) & 0xffff))
+#define LOWORD(l) ((WORD)(((uintptr_t)(l)) & 0xffff))
+#ifndef WM_COMMAND
+#define WM_COMMAND 0x0111
+#endif
+static inline DWORD GetLastError(void) { return 0; }
+#define CP_UTF8 65001
+// CT_CTYPE1 classification bits + LCMapString flags (Windows values; the
+// implementations live in MacUnicode.cpp).
+#define C1_UPPER   0x0001
+#define C1_LOWER   0x0002
+#define C1_DIGIT   0x0004
+#define C1_SPACE   0x0008
+#define C1_PUNCT   0x0010
+#define C1_CNTRL   0x0020
+#define C1_BLANK   0x0040
+#define C1_XDIGIT  0x0080
+#define C1_ALPHA   0x0100
+#define C1_DEFINED 0x0200
+#define LCMAP_LOWERCASE 0x00000100
+#define LCMAP_UPPERCASE 0x00000200
+#define LCMAP_SORTKEY   0x00000400
+static inline unsigned int GetACP(void) { return CP_UTF8; }  // documents are always UTF-8 here
+static inline int _itoa_s(int value, char *buf, size_t size, int radix)
+{ (void)radix; return snprintf(buf, size, "%d", value) < 0 ? 22 : 0; }
 
 // ── Boost ───────────────────────────────────────────────────────────────────
 #include <boost/regex.hpp>
@@ -184,6 +246,12 @@ typedef std::basic_string<char> tstring_base_check;   // narrow build sanity
 
 #include <PluginInterface.h>
 #include <Notepad_plus_msgs.h>
+
+// All SendMessage calls route through the GIL-releasing shim (the host
+// header's own nppData-based macro was #undef'd by Notepad_plus_msgs.h).
+#define SendMessage(h, m, w, l)  nppMacSendMessage((uintptr_t)(h), (uint32_t)(m), (uintptr_t)(w), (intptr_t)(l))
+#define SendMessageW SendMessage
+#define SendMessageA SendMessage
 
 typedef std::basic_string<TCHAR> tstring;
 

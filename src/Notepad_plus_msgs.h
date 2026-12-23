@@ -88,6 +88,11 @@ struct toolbarIconsWithDarkMode {
     void* hToolbarIconDarkMode;
 };
 
+// NPPM_SETLINENUMBERWIDTHMODE values (Windows parity; message is a
+// documented no-op on this host).
+#define LINENUMWIDTH_DYNAMIC  0
+#define LINENUMWIDTH_CONSTANT 1
+
 #define VAR_NOT_RECOGNIZED 0
 #define FULL_CURRENT_PATH 1
 #define CURRENT_DIRECTORY 2

@@ -3,5 +3,5 @@
 
 namespace NppPythonScript 
 {
-	DepthCounter ScintillaCallbackCounter::s_depth;
+	thread_local DepthCounter ScintillaCallbackCounter::s_depth;
 }

@@ -1,4 +1,8 @@
 #include "stdafx.h"
+
+#include <thread>
+#include <pythread.h>
+
 #include "WcharMbcsConverter.h"
 #include "PythonConsole.h"
 #include "ConsoleDialog.h"
@@ -245,9 +249,7 @@ void PythonConsole::writeError(boost::python::object text)
 
 void PythonConsole::stopStatement()
 {
-	DWORD threadID;
-	CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)PythonConsole::stopStatementWorker, this, 0, &threadID);
-
+	std::thread([this] { stopStatementWorker(this); }).detach();
 }
 
 DWORD PythonConsole::runCommand(boost::python::str text, boost::python::object pyStdout, boost::python::object pyStderr)
@@ -297,6 +299,10 @@ void PythonConsole::consume(std::shared_ptr<std::string> statement)
 	{
 		GILLock gilLock;
 
+		// See PythonHandler::runScriptWorker — SetAsyncExc needs the CPython
+		// ident of the executing thread, recorded here under the GIL.
+		setConsumerPythonIdent(PyThread_get_thread_ident());
+
 		try
 		{
 			boost::python::object oldStdout = m_sys.attr("stdout");
@@ -313,6 +319,8 @@ void PythonConsole::consume(std::shared_ptr<std::string> statement)
 			PyErr_Print();
 		}
 
+		setConsumerPythonIdent(0);
+
 	}
 
 	assert(mp_consoleDlg);
@@ -327,7 +335,9 @@ void PythonConsole::stopStatementWorker(PythonConsole *console)
 {
 	GILLock gilLock;
 
-	PyThreadState_SetAsyncExc((long)console->getConsumerThreadID(), PyExc_KeyboardInterrupt);
+	unsigned long ident = console->getConsumerThreadID();
+	if (ident != 0)
+		PyThreadState_SetAsyncExc(ident, PyExc_KeyboardInterrupt);
 
 }
 

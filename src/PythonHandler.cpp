@@ -1,6 +1,10 @@
 #include "stdafx.h"
 #include "PythonHandler.h"
 
+#include <crt_externs.h>
+#include <thread>
+#include <pythread.h>
+
 #include "Scintilla.h"
 #include "ScintillaWrapper.h"
 #include "ScintillaPython.h"
@@ -28,8 +32,8 @@ PythonHandler::PythonHandler(TCHAR *pluginsDir, TCHAR *configDir, HINSTANCE hIns
 	  mp_mainThreadState(NULL),
 	  m_consumerStarted(false)
 {
-	m_machineBaseDir.append(_T("\\PythonScript\\"));
-	m_userBaseDir.append(_T("\\PythonScript\\"));
+	m_machineBaseDir.append(_T("/PythonScript/"));
+	m_userBaseDir.append(_T("/PythonScript/"));
 
 	mp_notepad = createNotepadPlusWrapper();
 	mp_scintilla = createScintillaWrapper();
@@ -94,12 +98,20 @@ void PythonHandler::initPython()
 	PyConfig config;
 	PyConfig_InitPythonConfig(&config);
 
-	// Don't import site - if Python 2.7 doesn't find it as part of Py_Initialize,
-	// it does an exit(1) - AGH!
-	// unclear if this is still the case with python 3.12
 	config.site_import = 1;
-	config.use_environment = 0;
-	config.user_site_directory = 1;
+	config.use_environment = 0;    // host env vars must never redirect the runtime
+	config.user_site_directory = 0; // fully self-contained: no ~/.local site dirs
+	config.install_signal_handlers = 0; // the host app owns signal handling
+
+	// macOS: the interpreter is the bundled relocatable runtime at
+	// <plugins>/PythonScript/python (python-build-standalone layout:
+	// bin/, lib/python3.14/, lib/libpython3.14.dylib).
+	tstring pythonHome = m_machineBaseDir + _T("python");
+	status = PyConfig_SetBytesString(&config, &config.home, pythonHome.c_str());
+	if (PyStatus_Exception(status))
+	{
+		PyConfig_Clear(&config);
+	}
 
 #ifdef _DEBUG
 	config.verbose = 1;
@@ -120,43 +132,20 @@ void PythonHandler::initPython()
 	}
 
 	//appended or prepended below in this order
-	std::wstring machinelib = m_machineBaseDir + std::wstring(L"lib");
-	std::wstring userlib = m_userBaseDir + std::wstring(L"lib");
-	std::wstring machineScripts = m_machineBaseDir + std::wstring(L"scripts");
-	std::wstring userScripts = m_userBaseDir + std::wstring(L"scripts");
-	std::wstring machinelibTK = m_machineBaseDir + std::wstring(L"lib\\lib-tk");
+	tstring machinelib = m_machineBaseDir + _T("lib");
+	tstring userlib = m_userBaseDir + _T("lib");
+	tstring machineScripts = m_machineBaseDir + _T("scripts");
+	tstring userScripts = m_userBaseDir + _T("scripts");
 
-	std::shared_ptr<char> machinelibInUtf8 = WcharMbcsConverter::wchar2char(machinelib.c_str());
-	std::shared_ptr<char> userlibInUtf8 = WcharMbcsConverter::wchar2char(userlib.c_str());
-	std::shared_ptr<char> machineScriptsInUtf8 = WcharMbcsConverter::wchar2char(machineScripts.c_str());
-	std::shared_ptr<char> userScriptsInUtf8 = WcharMbcsConverter::wchar2char(userScripts.c_str());
-	std::shared_ptr<char> machinelibTKInUtf8 = WcharMbcsConverter::wchar2char(machinelibTK.c_str());
-
-	// If the user wants to use their installed python version, append the paths.
-	// If not (and they want to use the bundled python install), the default, then prepend the paths
-	if (ConfigFile::getInstance()->getSetting(_T("PREFERINSTALLEDPYTHON")) == _T("1"))
+	// PREFERINSTALLEDPYTHON is a Windows-only setting (system python27.dll);
+	// the macOS build always runs the bundled runtime, so the PythonScript
+	// lib/scripts directories are always prepended.
+	if (PySys_GetObject("path"))
 	{
-		/* Append our custom search path to sys.path */
-		if (PySys_GetObject("path"))
-		{
-			PyList_Append(PySys_GetObject("path"), PyUnicode_FromString(machinelibInUtf8.get()));
-			PyList_Append(PySys_GetObject("path"), PyUnicode_FromString(userlibInUtf8.get()));
-			PyList_Append(PySys_GetObject("path"), PyUnicode_FromString(machineScriptsInUtf8.get()));
-			PyList_Append(PySys_GetObject("path"), PyUnicode_FromString(userScriptsInUtf8.get()));
-			PyList_Append(PySys_GetObject("path"), PyUnicode_FromString(machinelibTKInUtf8.get()));
-		}
-	}
-	else
-	{
-		/* Prepend via insert our custom search path to sys.path */
-		if (PySys_GetObject("path"))
-		{
-			PyList_Insert(PySys_GetObject("path"), 0, PyUnicode_FromString(machinelibInUtf8.get()));
-			PyList_Insert(PySys_GetObject("path"), 1, PyUnicode_FromString(userlibInUtf8.get()));
-			PyList_Insert(PySys_GetObject("path"), 2, PyUnicode_FromString(machineScriptsInUtf8.get()));
-			PyList_Insert(PySys_GetObject("path"), 3, PyUnicode_FromString(userScriptsInUtf8.get()));
-			PyList_Insert(PySys_GetObject("path"), 4, PyUnicode_FromString(machinelibTKInUtf8.get()));
-		}
+		PyList_Insert(PySys_GetObject("path"), 0, PyUnicode_FromString(machinelib.c_str()));
+		PyList_Insert(PySys_GetObject("path"), 1, PyUnicode_FromString(userlib.c_str()));
+		PyList_Insert(PySys_GetObject("path"), 2, PyUnicode_FromString(machineScripts.c_str()));
+		PyList_Insert(PySys_GetObject("path"), 3, PyUnicode_FromString(userScripts.c_str()));
 	}
 
 	std::string importSys("import sys\n");
@@ -175,17 +164,16 @@ void PythonHandler::initPython()
 
 void PythonHandler::initSysArgv()
 {
-	LPWSTR commandLine = ::GetCommandLineW();
-	int argc;
-	LPWSTR* argv = ::CommandLineToArgvW(commandLine, &argc);
-
+	// macOS: the host process arguments, straight from the C runtime.
+	int argc = *_NSGetArgc();
+	char **argv = *_NSGetArgv();
 
 	boost::python::list argvList;
 	for(int currentArg = 0; currentArg != argc; ++currentArg)
 	{
-		std::shared_ptr<char> argInUtf8 = WcharMbcsConverter::wchar2char(argv[currentArg]);
-		PyObject* unicodeArg = PyUnicode_FromString(argInUtf8.get());
-
+		PyObject* unicodeArg = PyUnicode_DecodeUTF8(argv[currentArg],
+		                                            (Py_ssize_t)strlen(argv[currentArg]),
+		                                            "replace");
 		argvList.append(boost::python::handle<>(unicodeArg));
 	}
 
@@ -220,18 +208,18 @@ bool PythonHandler::containsExtendedChars(char *s)
 void PythonHandler::runStartupScripts()
 {
 
-	// Machine scripts (N++\Plugins\PythonScript\scripts dir)
+	// Machine scripts (<plugins>/PythonScript/scripts dir)
 	tstring startupPath(m_machineBaseDir);
-	startupPath.append(_T("scripts\\startup.py"));
+	startupPath.append(_T("scripts/startup.py"));
 	if (::PathFileExists(startupPath.c_str()))
 	{
 
 		runScript(startupPath, true);
 	}
 
-	// User scripts ($CONFIGDIR$\PythonScript\scripts dir)
+	// User scripts ($CONFIGDIR$/PythonScript/scripts dir)
 	startupPath = m_userBaseDir;
-	startupPath.append(_T("scripts\\startup.py"));
+	startupPath.append(_T("scripts/startup.py"));
 	if (::PathFileExists(startupPath.c_str()))
 	{
 		runScript(startupPath, true);
@@ -297,6 +285,11 @@ void PythonHandler::runScriptWorker(const std::shared_ptr<RunScriptArgs>& args)
 
 	GILLock gilLock;
 
+	// Record the CPython ident of the thread actually executing, so
+	// stopScript() can aim PyThreadState_SetAsyncExc correctly (macOS: the
+	// OS thread id is NOT the Python ident, unlike Windows).
+	setConsumerPythonIdent(PyThread_get_thread_ident());
+
 	if (args->m_isStatement)
 	{
 		if (PyRun_SimpleString(WcharMbcsConverter::tchar2char(args->m_filename.c_str()).get()) == -1)
@@ -334,6 +327,8 @@ void PythonHandler::runScriptWorker(const std::shared_ptr<RunScriptArgs>& args)
 
 	}
 
+	setConsumerPythonIdent(0);   // idle: a stray stopScript() must hit nobody
+
 	if (NULL != args->m_completedEvent)
 	{
 		SetEvent(args->m_completedEvent);
@@ -342,11 +337,11 @@ void PythonHandler::runScriptWorker(const std::shared_ptr<RunScriptArgs>& args)
 
 void PythonHandler::notify(SCNotification *notifyCode)
 {
-	if (notifyCode->nmhdr.hwndFrom == m_scintilla1Handle || notifyCode->nmhdr.hwndFrom == m_scintilla2Handle)
+	if ((uintptr_t)notifyCode->nmhdr.hwndFrom == m_scintilla1Handle || (uintptr_t)notifyCode->nmhdr.hwndFrom == m_scintilla2Handle)
 	{
 		mp_scintilla->notify(notifyCode);
 	}
-	else if (notifyCode->nmhdr.hwndFrom != mp_console->getScintillaHwnd()) // ignore console notifications
+	else if ((uintptr_t)notifyCode->nmhdr.hwndFrom != mp_console->getScintillaHwnd()) // ignore console notifications
 	{
 		// Change the active scintilla handle for the "buffer" variable if the active buffer has changed
 		if (notifyCode->nmhdr.code == NPPN_BUFFERACTIVATED)
@@ -371,8 +366,7 @@ void PythonHandler::queueComplete()
 
 void PythonHandler::stopScript()
 {
-	DWORD threadID;
-	CreateThread(NULL, 0, reinterpret_cast<LPTHREAD_START_ROUTINE>(stopScriptWorker), this, 0, &threadID);
+	std::thread([this] { stopScriptWorker(this); }).detach();
 }
 
 
@@ -380,7 +374,9 @@ void PythonHandler::stopScriptWorker(PythonHandler *handler)
 {
 	GILLock gilLock;
 
-	PyThreadState_SetAsyncExc((long)handler->getExecutingThreadID(), PyExc_KeyboardInterrupt);
+	unsigned long ident = handler->getExecutingThreadID();
+	if (ident != 0)
+		PyThreadState_SetAsyncExc(ident, PyExc_KeyboardInterrupt);
 
 }
 

@@ -1,9 +1,13 @@
+// PythonScript.macos — ConsoleDialog.h (macOS rewrite)
+//
+// The Python console panel: a docked view with a read-only Scintilla output
+// (a real ScintillaView from the host's own class, so `console.editor`
+// scripting works), a ">>>"/"..." prompt label, a combo-box input with
+// history, and a Run/Stop button. Docking goes through the Windows-named
+// tTbData surface (NPPM_DMMREGASDCKDLG), which also gives the panel
+// visible-at-quit restore. Implementation: mac/ConsoleDialogMac.mm.
 #ifndef _CONSOLEDIALOG_H
 #define _CONSOLEDIALOG_H
-
-#ifndef DOCKINGDLGINTERFACE_H
-#include "DockingDlgInterface.h"
-#endif
 
 struct SCNotification;
 struct NppData;
@@ -12,20 +16,20 @@ namespace NppPythonScript
 {
 
 class ConsoleInterface;
-struct LineDetails;
 
-class ConsoleDialog : public DockingDlgInterface
+class ConsoleDialog
 {
 public:
 	ConsoleDialog();
 	ConsoleDialog(const ConsoleDialog& other) = delete;
+	ConsoleDialog& operator = (const ConsoleDialog&) = delete;
 	~ConsoleDialog();
-
 
 	void initDialog(HINSTANCE hInst, NppData& nppData, ConsoleInterface *console);
 
-    void doDialog();
+	void doDialog();
 	void hide();
+	bool isCreated() const { return m_created; }
 
 	void writeCmdText(size_t length, const char *text);
 	void writeText(size_t length, const char *text);
@@ -33,72 +37,51 @@ public:
 	void writeError(size_t length, const char *text);
 	void clearText();
 	void setPrompt(std::string prompt);
-	std::string getStandardPrompt();
-	std::string getContinuePrompt();
-	HWND getScintillaHwnd() { return m_scintilla; }
+	std::string getStandardPrompt() { return m_standardPrompt; }
+	std::string getContinuePrompt() { return m_continuePrompt; }
+	HWND getScintillaHwnd();
 
-	void giveInputFocus() { SetFocus(m_hCombo); }
+	void giveInputFocus();
 
 	void runEnabled(bool enabled);
 
-	NppData m_nppData;
-
-protected:
-	virtual INT_PTR CALLBACK run_dlgProc(UINT Message, WPARAM wParam, LPARAM lParam);
-
-private:
-	ConsoleDialog& operator = (const ConsoleDialog&); // assignment operator disabled
-
-	void createOutputWindow(HWND hParentWindow);
+	// Called by the input UI (mac layer).
 	void runStatement();
 	void stopStatement();
+	void historyAdd(const char *line);
 
-	LRESULT run_inputWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam);
-	static LRESULT inputWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam);
-	static LRESULT scintillaWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam);
+	NppData m_nppData;
 
+private:
+	void createPanel();                   // main thread
+	void appendWithStyle(int style, size_t length, const char *text);
 
-	void historyNext();
-	void historyPrevious();
-	void historyAdd(const TCHAR *line);
-	void historyEnd();
-	void selectComboboxItem();
-
-	LRESULT callScintilla(UINT message, WPARAM wParam = 0, LPARAM lParam = 0)
-	{	return ::SendMessage(m_scintilla, message, wParam, lParam); }
-
-	/* Styler functions */
-	void onStyleNeeded(SCNotification* notification);
-	bool parsePythonErrorLine(LineDetails *lineDetails);
-	bool parseVSErrorLine(LineDetails *lineDetails);
-	bool parseGCCErrorLine(LineDetails *lineDetails);
-	//void styleDefaultLine(int lineNumber, int lineLength, const char *line);
-	void onHotspotClick(SCNotification* notification);
-	bool parseLine(LineDetails *lineDetails);
-
-	bool isValidFilenameChar(char ch)
-	{	return (ch != '<' && ch != '>' && ch != ':' && ch != '|' && ch != '\"' && ch != '?'); };
-
-	//HWND m_hNpp;
-	tTbData* m_data;
-	HWND m_scintilla;
-	static WNDPROC s_originalScintillaWndProc;
-	HWND m_hCombo; // ComboBox
-	HWND m_hInput;  // Input ComboBox
 	ConsoleInterface *m_console;
 	std::string m_standardPrompt;
 	std::string m_continuePrompt;
 	std::string m_currentPrompt;
-	WNDPROC m_originalInputWndProc;
-	HICON m_hTabIcon;
 
+	bool m_created;
 	bool m_runButtonIsRun;
+	uint64_t m_panelHandle;               // docking handle
 
-	HMENU m_hContext;
-	bool m_colorOutput;
-	int m_user_color;
-	bool m_customizeConsoleErrorColor;
-	int m_customConsoleErrorColor;
+	// Objective-C pieces, type-erased (NSView*, ScintillaView*, NSComboBox*,
+	// NSTextField*, NSButton*, target object).
+	void *m_panelView;
+	void *m_outputView;
+	void *m_inputCombo;
+	void *m_promptLabel;
+	void *m_runButton;
+	void *m_objcTarget;
+
+	std::vector<std::string> m_history;
+	// Output written before the panel exists (buffered, flushed on create).
+	std::vector<std::pair<int, std::string> > m_pending;
+
+	bool m_colorOutput;                   // COLORIZEOUTPUT != -1
+	int  m_userColor;                     // COLORREF (0xBBGGRR)
+	bool m_customErrorColor;              // CUSTOMCONSOLEERRORCOLOR != -1
+	int  m_errorColor;                    // COLORREF (0xBBGGRR)
 };
 
 enum ErrorLevel
@@ -107,17 +90,6 @@ enum ErrorLevel
 	EL_INFO,
 	EL_WARNING,
 	EL_ERROR
-};
-
-struct LineDetails
-{
-public:
-	char *line;
-	size_t lineLength;
-	idx_t errorLineNo;
-	idx_t filenameStart;
-	idx_t filenameEnd;
-	ErrorLevel errorLevel;
 };
 
 }

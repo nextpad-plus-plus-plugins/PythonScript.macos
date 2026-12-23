@@ -2,6 +2,7 @@
 #define _ENUMS_H
 
 #ifndef SCILEXER_H
+#include "SciCompat.h"
 #include "SciLexer.h"
 #endif
 

@@ -1,5 +1,8 @@
 #include "stdafx.h"
 
+#include <crt_externs.h>
+extern "C" void nppMacRequestUserAttention(void);
+
 #include "Scintilla.h"
 #include "WcharMbcsConverter.h"
 #include "NotepadPlusWrapper.h"
@@ -15,6 +18,8 @@
 #include "ScintillaCallbackCounter.h"
 #include "InvalidValueProvidedException.h"
 #include "Enums.h"
+
+extern NppData g_nppData;   // PluginMain.mm
 
 namespace NppPythonScript
 {
@@ -220,14 +225,59 @@ bool NotepadPlusWrapper::newDocumentWithFilename(const char *filename)
 	return saveAs(filename);
 }
 
+// macOS: the host does not implement NPPM_SAVECURRENTFILEAS, so Save-As is
+// emulated plugin-side. The buffer's text (always UTF-8 on this host) is
+// written to the target file; for saveAs the untitled/current buffer is then
+// marked clean, closed, and the file opened in its place — the visible
+// outcome of the Windows message, with the documented difference that the
+// buffer ID changes. saveAsCopy only writes the file.
+static bool writeCurrentBufferTo(HWND nppHandle, const char *filename)
+{
+	if (!filename || !*filename) return false;
+	int which = 0;
+	::SendMessage(nppHandle, NPPM_GETCURRENTSCINTILLA, 0, reinterpret_cast<LPARAM>(&which));
+	HWND sci = which ? g_nppData._scintillaSecondHandle : g_nppData._scintillaMainHandle;
+	intptr_t length = ::SendMessage(sci, SCI_GETLENGTH, 0, 0);
+	std::vector<char> text((size_t)length + 1, 0);
+	::SendMessage(sci, SCI_GETTEXT, (WPARAM)(length + 1), reinterpret_cast<LPARAM>(text.data()));
+	FILE *f = fopen(filename, "wb");
+	if (!f) return false;
+	size_t written = length ? fwrite(text.data(), 1, (size_t)length, f) : 0;
+	fclose(f);
+	return written == (size_t)length;
+}
+
 bool NotepadPlusWrapper::saveAs(const char *filename)
 {
-	return static_cast<bool>(callNotepad(NPPM_SAVECURRENTFILEAS, FALSE, reinterpret_cast<LPARAM>(WcharMbcsConverter::char2tchar(filename).get())));
+	// A future host may implement the real message; prefer it.
+	if (callNotepad(NPPM_SAVECURRENTFILEAS, FALSE, reinterpret_cast<LPARAM>(WcharMbcsConverter::char2tchar(filename).get())))
+		return true;
+
+	notAllowedInScintillaCallback("saveAs() cannot be called in a synchronous editor callback. "
+		"Use an asynchronous callback, or avoid using saveAs() in the callback handler");
+
+	if (!writeCurrentBufferTo(m_nppHandle, filename))
+		return false;
+
+	int which = 0;
+	::SendMessage(m_nppHandle, NPPM_GETCURRENTSCINTILLA, 0, reinterpret_cast<LPARAM>(&which));
+	HWND sci = which ? g_nppData._scintillaSecondHandle : g_nppData._scintillaMainHandle;
+	::SendMessage(sci, SCI_SETSAVEPOINT, 0, 0);          // clean: close won't prompt
+	callNotepad(NPPM_MENUCOMMAND, 0, IDM_FILE_CLOSE);    // close the old identity
+	if (!callNotepad(NPPM_DOOPEN, 0, reinterpret_cast<LPARAM>(WcharMbcsConverter::char2tchar(filename).get())))
+		return false;
+	// Run a REAL host save of the now-named buffer so the save notification
+	// pair (NPPN_FILEBEFORESAVE/NPPN_FILESAVED) fires, as it would for the
+	// Windows NPPM_SAVECURRENTFILEAS.
+	callNotepad(NPPM_MAKECURRENTBUFFERDIRTY);
+	return static_cast<bool>(callNotepad(NPPM_SAVECURRENTFILE));
 }
 
 bool NotepadPlusWrapper::saveAsCopy(const char *filename)
 {
-	return static_cast<bool>(callNotepad(NPPM_SAVECURRENTFILEAS, TRUE, reinterpret_cast<LPARAM>(WcharMbcsConverter::char2tchar(filename).get())));
+	if (callNotepad(NPPM_SAVECURRENTFILEAS, TRUE, reinterpret_cast<LPARAM>(WcharMbcsConverter::char2tchar(filename).get())))
+		return true;
+	return writeCurrentBufferTo(m_nppHandle, filename);
 }
 
 bool NotepadPlusWrapper::open(const char *filename)
@@ -271,9 +321,9 @@ boost::python::str NotepadPlusWrapper::getPluginVersion()
 
 boost::python::list NotepadPlusWrapper::getFiles()
 {
-	idx_t count;
-	intptr_t bufferID;
-
+	// macOS: the deprecated NPPM_GETOPENFILENAMES* block transfers are not
+	// implemented by the host; the same tuples are built from the per-buffer
+	// messages (count -> buffer id -> full path), which the host does handle.
 	boost::python::list files;
 
 	int view = 0;
@@ -281,36 +331,20 @@ boost::python::list NotepadPlusWrapper::getFiles()
 	if (onlyOneView) { view = getCurrentView(); }
 	int view_end = onlyOneView ? view : 1;
 
-	for(view; view <= view_end; view++)
+	for(; view <= view_end; view++)
 	{
-		count = (idx_t)callNotepad(NPPM_GETNBOPENFILES, 0, view ? SECOND_VIEW : PRIMARY_VIEW);
+		idx_t count = (idx_t)callNotepad(NPPM_GETNBOPENFILES, 0, view ? SECOND_VIEW : PRIMARY_VIEW);
 
-		TCHAR **fileNames = (TCHAR **)new TCHAR*[count];
-		for (idx_t i = 0 ; i < count ; i++)
+		for(idx_t pos = 0; pos < count; pos++)
 		{
-			fileNames[i] = new TCHAR[MAX_PATH];
-		}
-
-		if (callNotepad(view ? NPPM_GETOPENFILENAMESSECOND_DEPRECATED : NPPM_GETOPENFILENAMESPRIMARY_DEPRECATED,
-							reinterpret_cast<WPARAM>(fileNames), static_cast<LPARAM>(count)))
-		{
-			for(idx_t pos = 0; pos < count; pos++)
+			intptr_t bufferID = callNotepad(NPPM_GETBUFFERIDFROMPOS, pos, view);
+			if (bufferID)
 			{
-				bufferID = callNotepad(NPPM_GETBUFFERIDFROMPOS, pos, view);
-				if (bufferID)
-				{
-					std::shared_ptr<char> mbFilename = WcharMbcsConverter::tchar2char(fileNames[pos]);
-					files.append(boost::python::make_tuple(const_cast<const char*>(mbFilename.get()), bufferID, pos, view));
-				}
+				char filename[MAX_PATH]{};
+				callNotepad(NPPM_GETFULLPATHFROMBUFFERID, static_cast<WPARAM>(bufferID), reinterpret_cast<LPARAM>(filename));
+				files.append(boost::python::make_tuple(const_cast<const char*>(filename), bufferID, pos, view));
 			}
 		}
-
-		for (idx_t i = 0 ; i < count ; i++)
-		{
-			delete [] fileNames[i];
-		}
-
-		delete [] fileNames;
 	}
 
 	return files;
@@ -392,20 +426,24 @@ void NotepadPlusWrapper::saveCurrentSession(const char *filename)
 
 boost::shared_ptr<ScintillaWrapper> NotepadPlusWrapper::createScintilla()
 {
+	// Windows-parity error first: in a synchronous callback the API contract
+	// (and the upstream test suite) expects the "not allowed in a
+	// synchronous" refusal, whatever the platform.
 	notAllowedInScintillaCallback("createScintilla() is not allowed in a synchronous editor callback.  Use an asynchronous callback, or avoid calling createScintilla() in the callback handler.");
-	LRESULT handle = callNotepad(NPPM_CREATESCINTILLAHANDLE, 0, NULL);
 
-	// return copy
-	return boost::shared_ptr<ScintillaWrapper>(new ScintillaWrapper((HWND)handle, m_nppHandle));
+	// Nextpad++ macOS has no hidden-Scintilla surface (every buffer owns a
+	// live editor; a BufferID works anywhere a Scintilla handle does), so
+	// NPPM_CREATESCINTILLAHANDLE is deliberately unsupported here.
+	throw NotSupportedException("notepad.createScintilla() is not supported on Nextpad++ macOS. "
+		"Every buffer has its own live editor: pass a buffer ID where an editor is needed instead.");
 }
 
 void NotepadPlusWrapper::destroyScintilla(boost::shared_ptr<ScintillaWrapper> buffer)
 {
 	if (buffer)
 	{
-		notAllowedInScintillaCallback("destroyScintilla() is not allowed in a synchronous editor callback.  Use an asynchronous callback, or avoid calling destroyScintilla() in the callback handler.");
-		callNotepad(NPPM_DESTROYSCINTILLAHANDLE_DEPRECATED, 0, reinterpret_cast<LPARAM>(buffer->getHandle()));
-		buffer->invalidateHandle();
+		throw NotSupportedException("notepad.destroyScintilla() is not supported on Nextpad++ macOS "
+			"(notepad.createScintilla() cannot create one).");
 	}
 }
 
@@ -464,34 +502,34 @@ bool NotepadPlusWrapper::saveAllFiles()
 
 boost::python::str NotepadPlusWrapper::getPluginConfigDir()
 {
-	LRESULT size = callNotepad(NPPM_GETPLUGINSCONFIGDIR, 0, NULL);
-	wchar_t* result(new wchar_t[size+1]);
-	callNotepad(NPPM_GETPLUGINSCONFIGDIR, size+1, reinterpret_cast<LPARAM>(result));
-	return boost::python::str(const_cast<const char *>(WcharMbcsConverter::tchar2char(result).get()));
+	// Host contract: writes up to 1024 bytes into lParam (no size probe).
+	char result[1024]{};
+	callNotepad(NPPM_GETPLUGINSCONFIGDIR, sizeof(result), reinterpret_cast<LPARAM>(result));
+	return boost::python::str(const_cast<const char *>(result));
 }
 
 boost::python::str NotepadPlusWrapper::getPluginHomePath()
 {
-	LRESULT size = callNotepad(NPPM_GETPLUGINHOMEPATH, 0, NULL);
-	wchar_t* result(new wchar_t[size+1]);
-	callNotepad(NPPM_GETPLUGINHOMEPATH, size+1, reinterpret_cast<LPARAM>(result));
-	return boost::python::str(const_cast<const char *>(WcharMbcsConverter::tchar2char(result).get()));
+	// Host contract: writes up to 1024 bytes into lParam (no size probe).
+	char result[1024]{};
+	callNotepad(NPPM_GETPLUGINHOMEPATH, sizeof(result), reinterpret_cast<LPARAM>(result));
+	return boost::python::str(const_cast<const char *>(result));
 }
 
 boost::python::str NotepadPlusWrapper::getSettingsOnCloudPath()
 {
-	LRESULT size = callNotepad(NPPM_GETSETTINGSONCLOUDPATH, 0, NULL);
-	wchar_t* result(new wchar_t[size+1]);
-	callNotepad(NPPM_GETSETTINGSONCLOUDPATH, size+1, reinterpret_cast<LPARAM>(result));
-	return boost::python::str(const_cast<const char *>(WcharMbcsConverter::tchar2char(result).get()));
+	// Host contract: writes up to 1024 bytes into lParam (no size probe).
+	char result[1024]{};
+	callNotepad(NPPM_GETSETTINGSONCLOUDPATH, sizeof(result), reinterpret_cast<LPARAM>(result));
+	return boost::python::str(const_cast<const char *>(result));
 }
 
 boost::python::str NotepadPlusWrapper::getSettingsDirPath()
 {
-	LRESULT size = callNotepad(NPPM_GETNPPSETTINGSDIRPATH, 0, NULL);
-	wchar_t* result(new wchar_t[size + 1]);
-	callNotepad(NPPM_GETNPPSETTINGSDIRPATH, size + 1, reinterpret_cast<LPARAM>(result));
-	return boost::python::str(const_cast<const char*>(WcharMbcsConverter::tchar2char(result).get()));
+	// Host contract: writes up to 1024 bytes into lParam (no size probe).
+	char result[1024]{};
+	callNotepad(NPPM_GETNPPSETTINGSDIRPATH, sizeof(result), reinterpret_cast<LPARAM>(result));
+	return boost::python::str(const_cast<const char *>(result));
 }
 
 intptr_t NotepadPlusWrapper::getBookMarkID()
@@ -834,7 +872,7 @@ bool NotepadPlusWrapper::runPluginCommand(boost::python::str pluginName, boost::
 		idx_t commandID = menuManager->findPluginCommand(tpluginName.get(), tmenuOption.get(), refreshCache);
 		if (commandID)
 		{
-			::SendMessage(m_nppHandle, WM_COMMAND, commandID, 0);
+			menuManager->performFoundCommand(commandID);
 			retVal = true;
 		}
 
@@ -854,7 +892,7 @@ bool NotepadPlusWrapper::runMenuCommand(boost::python::str menuName, boost::pyth
 		idx_t commandID = menuManager->findMenuCommand(tmenuName.get(), tmenuOption.get(), refreshCache);
 		if (commandID)
 		{
-			::SendMessage(m_nppHandle, WM_COMMAND, commandID, 0);
+			menuManager->performFoundCommand(commandID);
 			retVal = true;
 		}
 
@@ -871,7 +909,16 @@ boost::python::str NotepadPlusWrapper::getNppDir()
 
 boost::python::str NotepadPlusWrapper::getCommandLine()
 {
-	return boost::python::str(const_cast<const char *>(WcharMbcsConverter::tchar2char(::GetCommandLine()).get()));
+	// macOS: reassembled from the process argument vector.
+	int argc = *_NSGetArgc();
+	char **argv = *_NSGetArgv();
+	std::string cmdLine;
+	for (int i = 0; i < argc; ++i)
+	{
+		if (i) cmdLine += " ";
+		cmdLine += argv[i];
+	}
+	return boost::python::str(cmdLine.c_str());
 }
 
 bool NotepadPlusWrapper::allocateSupported()
@@ -999,19 +1046,17 @@ intptr_t NotepadPlusWrapper::getCurrentNativeLangEncoding()
 boost::python::str NotepadPlusWrapper::getLanguageName(int langType)
 {
 	size_t size = callNotepad(NPPM_GETLANGUAGENAME, langType, NULL);
-	wchar_t* result(new wchar_t[size+1]);
-	callNotepad(NPPM_GETLANGUAGENAME, langType, reinterpret_cast<LPARAM>(result));
-	std::shared_ptr<char> languageName = WcharMbcsConverter::tchar2char(result);
-	return boost::python::str(const_cast<const char *>(languageName.get()));
+	std::vector<char> result(size + 2, 0);
+	callNotepad(NPPM_GETLANGUAGENAME, langType, reinterpret_cast<LPARAM>(result.data()));
+	return boost::python::str(const_cast<const char *>(result.data()));
 }
 
 boost::python::str NotepadPlusWrapper::getLanguageDesc(int langType)
 {
 	size_t size = callNotepad(NPPM_GETLANGUAGEDESC, langType, NULL);
-	wchar_t* result(new wchar_t[size+1]);
-	callNotepad(NPPM_GETLANGUAGEDESC, langType, reinterpret_cast<LPARAM>(result));
-	std::shared_ptr<char> languageName = WcharMbcsConverter::tchar2char(result);
-	return boost::python::str(const_cast<const char *>(languageName.get()));
+	std::vector<char> result(size + 2, 0);
+	callNotepad(NPPM_GETLANGUAGEDESC, langType, reinterpret_cast<LPARAM>(result.data()));
+	return boost::python::str(const_cast<const char *>(result.data()));
 }
 
 bool NotepadPlusWrapper::getAppdataPluginsAllowed()
@@ -1058,7 +1103,15 @@ intptr_t NotepadPlusWrapper::decodeSci(int view)
 
 void NotepadPlusWrapper::launchFindInFilesDlg(std::wstring dir2Search, std::wstring filter)
 {
-	callNotepad(NPPM_LAUNCHFINDINFILESDLG, reinterpret_cast<WPARAM>(dir2Search.c_str()), reinterpret_cast<LPARAM>(filter.c_str()));
+	// Host does not implement NPPM_LAUNCHFINDINFILESDLG (returns 0); the
+	// Find-in-Files window is opened through the menu command instead. The
+	// dir/filter presets are not applied in that path (documented gap).
+	std::shared_ptr<char> dirUtf8 = WcharMbcsConverter::wchar2char(dir2Search.c_str());
+	std::shared_ptr<char> filterUtf8 = WcharMbcsConverter::wchar2char(filter.c_str());
+	if (!callNotepad(NPPM_LAUNCHFINDINFILESDLG, reinterpret_cast<WPARAM>(dirUtf8.get()), reinterpret_cast<LPARAM>(filterUtf8.get())))
+	{
+		callNotepad(NPPM_MENUCOMMAND, 0, IDM_SEARCH_FINDINFILES);
+	}
 }
 
 winVer NotepadPlusWrapper::getWindowsVersion()
@@ -1149,27 +1202,22 @@ bool NotepadPlusWrapper::addModificationFlags(uint32_t flags) {
 
 bool NotepadPlusWrapper::isSingleView() const
 {
-	HWND splitter_hwnd = FindWindowEx(m_nppHandle, NULL, L"splitterContainer", NULL);
-	return !IsWindowVisible(splitter_hwnd);
+	// macOS: no splitter HWND to probe; the second view is "in use" exactly
+	// when it holds at least one file (same observable answer as Windows).
+	return callNotepad(NPPM_GETNBOPENFILES, 0, SECOND_VIEW) == 0;
 }
 
 void NotepadPlusWrapper::flashWindow(UINT count, DWORD milliseconds) const
 {
-	FLASHWINFO flashinfo{};
-	flashinfo.cbSize = sizeof(flashinfo);
-	flashinfo.hwnd = m_nppHandle;
-	flashinfo.dwFlags = FLASHW_ALL;
-	flashinfo.dwTimeout = milliseconds;
-	flashinfo.uCount = count;
-
-	FlashWindowEx(&flashinfo);
+	// macOS equivalent of a flashing taskbar button: bounce the Dock icon.
+	(void)count; (void)milliseconds;
+	nppMacRequestUserAttention();
 }
 
 void NotepadPlusWrapper::notAllowedInScintillaCallback(const char *message)
 {
-	DWORD currentThreadID = ::GetCurrentThreadId();
-
-	if (currentThreadID == g_mainThreadID && ScintillaCallbackCounter::isInCallback())
+	// macOS: thread_local depth — see ScintillaWrapper::notAllowedInCallback.
+	if (ScintillaCallbackCounter::isInCallback())
 	{
 		throw NotAllowedInCallbackException(message);
 	}
@@ -1194,30 +1242,9 @@ void NotepadPlusWrapper::invalidValueProvided(const char *message)
 
 bool NotepadPlusWrapper::handleFileNameToLongPath(UINT nppmID, boost::python::str filename, WPARAM wParam)
 {
+	// macOS has no 8.3 short names; the path is passed through unchanged.
 	std::shared_ptr<TCHAR> s = WcharMbcsConverter::char2tchar((const char*)boost::python::extract<const char*>(filename));
-
-	const DWORD longPathBufferSize = ::GetLongPathName(s.get(), nullptr, 0);
-	if (longPathBufferSize == 0)
-	{
-		// Handle an error condition.
-		DEBUG_TRACE((L"GetLongPathName get size failed (%d)\n", GetLastError()));
-		return false;
-	}
-	else
-	{
-		std::vector<TCHAR> longNameFullpath(longPathBufferSize);
-
-		if (::GetLongPathName(s.get(), longNameFullpath.data(), static_cast<DWORD>(longNameFullpath.size())) != (longPathBufferSize - 1))
-		{
-			// Handle an error condition.
-			DEBUG_TRACE((L"GetLongPathName get path failed (%d)\n", GetLastError()));
-			return false;
-		}
-		else
-		{
-			return static_cast<bool>(callNotepad(nppmID, wParam, reinterpret_cast<LPARAM>(longNameFullpath.data())));
-		}
-	}
+	return static_cast<bool>(callNotepad(nppmID, wParam, reinterpret_cast<LPARAM>(s.get())));
 }
 
 }

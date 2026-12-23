@@ -60,10 +60,12 @@ regex_string_type u32_regex_traits::lookup_collatename(const charT* p1, const ch
 }
 
 charT u32_regex_traits::mapChar(charT c, DWORD mapFlags) {
-	U16_char u16 = UtfConversion::toUtf16(c);
-	U16_char u16mapped;
-	u16mapped.length(::LCMapStringW(LOCALE_USER_DEFAULT, mapFlags, u16, u16.length(), u16mapped, 2));
-	return UtfConversion::toUtf32(u16mapped);
+	// macOS: direct code-point case mapping (MacUnicode.cpp).
+	if (mapFlags & LCMAP_LOWERCASE)
+		return (charT)MacUnicode::toLower((uint32_t)c);
+	if (mapFlags & LCMAP_UPPERCASE)
+		return (charT)MacUnicode::toUpper((uint32_t)c);
+	return c;
 }
 
 regex_string_type u32_regex_traits::genSortkey(const charT* p1, const charT* p2, bool onlyPrimaryLevel) {
@@ -73,26 +75,10 @@ regex_string_type u32_regex_traits::genSortkey(const charT* p1, const charT* p2,
 }
 
 std::basic_string<UCHAR> u32_regex_traits::genSortkey(const std::wstring& wstr, bool onlyPrimaryLevel) {
-	int sortkey_byte_length = ::LCMapStringW(LOCALE_USER_DEFAULT, LCMAP_SORTKEY, wstr.c_str(), wstr.length(), 0,0);
-	if (sortkey_byte_length <= 0)
-		return std::basic_string<UCHAR>();
-	std::basic_string<UCHAR> sortkey(sortkey_byte_length, 0);
-	::LCMapStringW(LOCALE_USER_DEFAULT, LCMAP_SORTKEY, wstr.c_str(), wstr.length(), reinterpret_cast<LPWSTR>(UtfConversion::stringData(sortkey)), sortkey_byte_length);
-	// see http://blogs.msdn.com/b/michkap/archive/2004/12/30/344389.aspx for LCMapString sortkey format.
-	if (onlyPrimaryLevel) {
-		// Cut sortkey at separator, to keep only primary level.
-		static const UCHAR separator = 0x01;
-		size_t separator_position = sortkey.find(separator);
-		if (separator_position != sortkey.npos)
-			sortkey_byte_length = separator_position;
-	}
-	else {
-		// Remove unnecessary trailing null.
-		while (sortkey_byte_length > 0 && sortkey[static_cast<size_t>(sortkey_byte_length) - 1] == 0)
-			sortkey_byte_length--;
-	}
-	sortkey.resize(sortkey_byte_length);
-	return sortkey;
+	// macOS: locale collation key via wcsxfrm (primary level approximated by
+	// case folding + stripping combining marks first) — MacUnicode.cpp.
+	std::u32string u32(wstr.begin(), wstr.end());
+	return MacUnicode::sortKey(u32, onlyPrimaryLevel);
 }
 regex_string_type u32_regex_traits::convertSortkeyToInts(const std::basic_string<UCHAR>& sortkey) {
 	size_t length_as_ints = (sortkey.length()+2) / 3; // We store 3 bytes per int, to be certain we do not generate a negative int.

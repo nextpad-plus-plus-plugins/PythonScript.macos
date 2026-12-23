@@ -1,6 +1,8 @@
 #ifndef _SCINTILLAWRAPPER_H
 #define _SCINTILLAWRAPPER_H
 
+#include "Scintilla.h"
+
 #ifndef _SCINTILLACELL_H
 #include "ScintillaCells.h"
 #endif
@@ -3562,6 +3564,11 @@ public:
 protected:
 	void consume(std::shared_ptr<CallbackExecArgs> args);
 
+	// macOS: the host forwards only a small set of SCN_* codes to plugins;
+	// SCN_SAVEPOINTREACHED/LEFT are synthesized plugin-side — REACHED from
+	// editor.setSavePoint() and NPPN_FILESAVED, LEFT from the first modify
+	// after a save point (see notify()).
+	void synthesizeSavePointReached();
 
 private:
 	ScintillaWrapper() = delete; // default constructor disabled
@@ -3578,6 +3585,7 @@ private:
 	callbackT m_callbacks;
 
 	bool m_notificationsEnabled;
+	bool m_savePointClean = false;   // macOS save-point synthesis state
 
 	static void runCallbacks(CallbackExecArgs *args);
 

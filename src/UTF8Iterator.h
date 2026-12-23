@@ -3,6 +3,7 @@
 
 
 #include "UtfConversion.h"
+#include "MacUnicode.h"
 
 
 #ifndef ARRAY_LENGTH
@@ -25,7 +26,7 @@ public:
 	typedef charT                         char_type;
 	typedef std::size_t                   size_type;
 	typedef std::basic_string<charT>      string_type;
-	typedef boost::BOOST_REGEX_DETAIL_NS::lcid_type   locale_type;
+	typedef unsigned long                 locale_type;   // macOS: opaque (Windows lcid_type)
 	typedef boost::uint_least32_t         char_class_type;
 	
 	struct boost_extensions_tag{};
@@ -70,11 +71,10 @@ public:
 		if (!UtfConversion::isValidCodepoint(c))
 			return (class_mask & mask_invalid) != 0;
 		
-		U16_char u16c = UtfConversion::toUtf16(c);
-
-		WORD char_class[2];
-		if (::GetStringTypeExW(LOCALE_USER_DEFAULT, CT_CTYPE1, u16c, u16c.length(), &char_class[0])
-			&& (char_class[0] & class_mask & mask_CT_CTYPE1))
+		// macOS: POSIX wide-ctype classification (MacUnicode.cpp) delivers
+		// the same CT_CTYPE1 bits GetStringTypeExW produced on Windows.
+		WORD char_class[2] = { (WORD)MacUnicode::classifyCtype1((uint32_t)c), 0 };
+		if (char_class[0] & class_mask & mask_CT_CTYPE1)
 			return true;
 		return
 			(class_mask & mask_word) && (c == '_')

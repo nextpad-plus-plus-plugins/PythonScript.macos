@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "SciCompat.h"
 #include "ScintillaWrapper.h"
 #include "Scintilla.h"
 #include "GILManager.h"
@@ -178,6 +179,8 @@ void ScintillaWrapper::SetSavePoint()
 {
 	DEBUG_TRACE(L"ScintillaWrapper::SetSavePoint\n");
 	callScintilla(SCI_SETSAVEPOINT);
+	// macOS: the host does not forward SCN_SAVEPOINTREACHED; synthesize it.
+	synthesizeSavePointReached();
 }
 
 /** Retrieve a buffer of cells that can be past 2GB.

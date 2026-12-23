@@ -73,21 +73,60 @@ std::string ScintillaWrapper::getStringFromObject(boost::python::object o)
 	return raw;
 }
 
+void ScintillaWrapper::synthesizeSavePointReached()
+{
+	m_savePointClean = true;
+	if (!m_notificationsEnabled)
+		return;
+	SCNotification scn{};
+	scn.nmhdr.hwndFrom = (void *)m_handle;
+	scn.nmhdr.code = SCN_SAVEPOINTREACHED;
+	notify(&scn);
+}
+
 void ScintillaWrapper::notify(SCNotification *notifyCode)
 {
+	// macOS save-point synthesis: the host never forwards
+	// SCN_SAVEPOINTREACHED/LEFT, so LEFT is derived from the first real
+	// modification after a (synthesized) save point.
+	if (notifyCode->nmhdr.code == SCN_MODIFIED && m_savePointClean &&
+	    (notifyCode->modificationType & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT)))
+	{
+		m_savePointClean = false;
+		if (m_notificationsEnabled)
+		{
+			SCNotification scn{};
+			scn.nmhdr.hwndFrom = notifyCode->nmhdr.hwndFrom;
+			scn.nmhdr.code = SCN_SAVEPOINTLEFT;
+			notify(&scn);
+		}
+	}
+
 	if (!m_notificationsEnabled)
 		return;
 
 	{
 		NppPythonScript::GILLock gilLock;
 
-		NppPythonScript::MutexHolder hold(m_callbackMutex);
+		// The mutex only guards the m_callbacks map. It must NOT be held
+		// while Python callbacks run: a callback legitimately calls back
+		// into the host (dispatch_sync to the main thread), and the main
+		// thread may be entering notify() for its own notification at the
+		// same moment — holding the mutex across the callback deadlocks.
+		// Harvest the matching callbacks under the mutex, then release it.
+		std::list<boost::shared_ptr<ScintillaCallback> > matching;
+		{
+			NppPythonScript::MutexHolder hold(m_callbackMutex);
+			std::pair<callbackT::iterator, callbackT::iterator> callbackIter
+				= m_callbacks.equal_range(notifyCode->nmhdr.code);
+			while (callbackIter.first != callbackIter.second)
+			{
+				matching.push_back(callbackIter.first->second);
+				++callbackIter.first;
+			}
+		}
 
-
-		std::pair<callbackT::iterator, callbackT::iterator> callbackIter
-			= m_callbacks.equal_range(notifyCode->nmhdr.code);
-
-		if (callbackIter.first != callbackIter.second)
+		if (!matching.empty())
 		{
 			std::shared_ptr<CallbackExecArgs> callbackExec(new CallbackExecArgs());
 			std::shared_ptr<CallbackExecArgs> asyncCallbackExec(new CallbackExecArgs());
@@ -287,19 +326,18 @@ void ScintillaWrapper::notify(SCNotification *notifyCode)
 
 			bool hasSyncCallbacks = false;
 			bool hasAsyncCallbacks = false;
-			while (callbackIter.first != callbackIter.second)
+			for (std::list<boost::shared_ptr<ScintillaCallback> >::iterator cb = matching.begin(); cb != matching.end(); ++cb)
 			{
-				if (callbackIter.first->second->isAsync())
+				if ((*cb)->isAsync())
 				{
-					asyncCallbackExec->addCallback(callbackIter.first->second->getCallback());
+					asyncCallbackExec->addCallback((*cb)->getCallback());
 					hasAsyncCallbacks = true;
 				}
 				else
 				{
-					callbackExec->addCallback(callbackIter.first->second->getCallback());
+					callbackExec->addCallback((*cb)->getCallback());
 					hasSyncCallbacks = true;
 				}
-				++callbackIter.first;
 			}
 
 			if (hasAsyncCallbacks)
@@ -313,6 +351,11 @@ void ScintillaWrapper::notify(SCNotification *notifyCode)
 			{
 				callbackExec->setParams(params);
 				DEBUG_TRACE(L"Scintilla Sync callback\n");
+				// Synchronous callbacks run inline on THIS thread: mark the
+				// per-thread in-callback depth (host notifications arrive
+				// with it already set by beNotified; synthesized save-point
+				// notifications from the script thread need it here).
+				DepthLevel inCallback = ScintillaCallbackCounter::inCallback();
 				runCallbacks(callbackExec);
 			}
 
@@ -709,7 +752,7 @@ NppPythonScript::ReplaceEntry *ScintillaWrapper::convertWithPython(const char * 
 	ScintillaWrapper* instance = reinterpret_cast<ScintillaWrapper*>(state);
 	NppPythonScript::GroupDetail *wholeGroup = match->group(0);
 	boost::python::str replacement(instance->m_pythonReplaceFunction(boost::ref(match)));
-	std::string replacementStr = boost::python::extract<const char *>(replacement);
+	std::string replacementStr(static_cast<const char *>(boost::python::extract<const char *>(replacement)));
 
 	NppPythonScript::ReplaceEntry *entry = new NppPythonScript::ReplaceEntry(wholeGroup->start(), wholeGroup->end(), replacementStr.c_str(), replacementStr.size());
 	return entry;
@@ -1039,9 +1082,11 @@ boost::python::str ScintillaWrapper::getWord(boost::python::object position, boo
 
 void ScintillaWrapper::notAllowedInCallback(const char *message)
 {
-	DWORD currentThreadID = ::GetCurrentThreadId();
-
-	if (currentThreadID == g_mainThreadID && ScintillaCallbackCounter::isInCallback())
+	// macOS: the depth counter is thread_local, so this triggers exactly on
+	// the thread that is executing a synchronous callback — whether that is
+	// the main thread (host notifications) or the script thread
+	// (synthesized save-point notifications).
+	if (ScintillaCallbackCounter::isInCallback())
 	{
 		throw NotAllowedInCallbackException(message);
 	}
@@ -1051,7 +1096,8 @@ void ScintillaWrapper::swapColours()
 {
 	intptr_t foreground = 0;
 	intptr_t background = 0;
-	SendMessage(m_handle, WM_SETREDRAW, FALSE, 0);
+	// macOS: no WM_SETREDRAW / InvalidateRect — Scintilla redraws itself
+	// after each style change (a visible flash is exactly what this wants).
 	for(int i = 255; i >= 0; --i)
 	{
 		foreground = callScintilla(SCI_STYLEGETFORE, i);
@@ -1059,9 +1105,6 @@ void ScintillaWrapper::swapColours()
 		SendMessage(m_handle, SCI_STYLESETFORE, i, background);
 		SendMessage(m_handle, SCI_STYLESETBACK, i, foreground);
 	}
-	SendMessage(m_handle, WM_SETREDRAW, TRUE, 0);
-	InvalidateRect (m_handle, NULL, TRUE);
-	UpdateWindow (m_handle);
 }
 
 void ScintillaWrapper::flashMilliseconds(int milliseconds)

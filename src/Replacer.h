@@ -123,7 +123,7 @@ GroupDetail* BoostRegexMatch<CharTraitsT>::group(int groupNo)
 template <class CharTraitsT>
 GroupDetail* BoostRegexMatch<CharTraitsT>::groupName(const char *groupName)
 {
-	CharTraitsT::string_type groupNameU32 = toStringType<CharTraitsT::string_type>(ConstString<char>(groupName));
+	typename CharTraitsT::string_type groupNameU32 = toStringType<typename CharTraitsT::string_type>(ConstString<char>(groupName));
 	int groupIndex = m_match->named_subexpression_index(groupNameU32.c_str(), groupNameU32.c_str() + groupNameU32.size());
 	return group(groupIndex);
 }
@@ -131,15 +131,15 @@ GroupDetail* BoostRegexMatch<CharTraitsT>::groupName(const char *groupName)
 template <class CharTraitsT>
 int BoostRegexMatch<CharTraitsT>::groupIndexFromName(const char *groupName)
 {
-	CharTraitsT::string_type groupNameU32 = toStringType<CharTraitsT::string_type>(ConstString<char>(groupName));
+	typename CharTraitsT::string_type groupNameU32 = toStringType<typename CharTraitsT::string_type>(ConstString<char>(groupName));
 	return m_match->named_subexpression_index(groupNameU32.c_str(), groupNameU32.c_str() + groupNameU32.size());
 }
 
 template <class CharTraitsT>
 void BoostRegexMatch<CharTraitsT>::expand(const char *format, char **result, size_t *resultLength)
 {
-	CharTraitsT::string_type formatString = CharTraitsT::fromChars(format);
-	CharTraitsT::string_type resultString = m_match->format(formatString, boost::regex_constants::format_all);
+	typename CharTraitsT::string_type formatString = CharTraitsT::fromChars(format);
+	typename CharTraitsT::string_type resultString = m_match->format(formatString, boost::regex_constants::format_all);
 
 	std::string charResult(CharTraitsT::toCharString(resultString));
 
@@ -296,11 +296,11 @@ bool Replacer<CharTraitsT>::startReplace(const char *text, const int textLength,
 
 	boost::regex_constants::syntax_option_type syntax_flags = getSyntaxFlags(flags);
 
-	CharTraitsT::regex_type r = CharTraitsT::regex_type(toStringType<CharTraitsT::string_type>(ConstString<char>(search)), syntax_flags);
+	typename CharTraitsT::regex_type r = typename CharTraitsT::regex_type(toStringType<typename CharTraitsT::string_type>(ConstString<char>(search)), syntax_flags);
 
-	CharTraitsT::text_iterator_type start(text, startPosition, textLength);
-	CharTraitsT::text_iterator_type end(text, textLength, textLength);
-	CharTraitsT::regex_iterator_type iteratorEnd;
+	typename CharTraitsT::text_iterator_type start(text, startPosition, textLength);
+	typename CharTraitsT::text_iterator_type end(text, textLength, textLength);
+	typename CharTraitsT::regex_iterator_type iteratorEnd;
 	BoostRegexMatch<CharTraitsT> match(text);
 
 	bool checkCountOfReplaces = false;
@@ -311,9 +311,9 @@ bool Replacer<CharTraitsT>::startReplace(const char *text, const int textLength,
 
 
 
-	for(CharTraitsT::regex_iterator_type it(start, end, r, getMatchFlags(flags)); it != iteratorEnd; ++it)
+	for(typename CharTraitsT::regex_iterator_type it(start, end, r, getMatchFlags(flags)); it != iteratorEnd; ++it)
 	{
-		boost::match_results<CharTraitsT::text_iterator_type> boost_match_results(*it);
+		boost::match_results<typename CharTraitsT::text_iterator_type> boost_match_results(*it);
 
 		match.setMatchResults(&boost_match_results);
 		ReplaceEntry* entry = converter(text, &match, converterState);
@@ -340,11 +340,11 @@ void Replacer<CharTraitsT>::search(const char *text, const int textLength,
 
 	boost::regex_constants::syntax_option_type syntax_flags = getSyntaxFlags(flags);
 
-	CharTraitsT::regex_type r = CharTraitsT::regex_type(toStringType<CharTraitsT::string_type>(ConstString<char>(search)), syntax_flags);
+	typename CharTraitsT::regex_type r = typename CharTraitsT::regex_type(toStringType<typename CharTraitsT::string_type>(ConstString<char>(search)), syntax_flags);
 
-	CharTraitsT::text_iterator_type start(text, startPosition, textLength);
-	CharTraitsT::text_iterator_type end(text, textLength, textLength);
-	CharTraitsT::regex_iterator_type iteratorEnd;
+	typename CharTraitsT::text_iterator_type start(text, startPosition, textLength);
+	typename CharTraitsT::text_iterator_type end(text, textLength, textLength);
+	typename CharTraitsT::regex_iterator_type iteratorEnd;
 	BoostRegexMatch<CharTraitsT> match(text);
 
 	bool checkCountOfSearches = false;
@@ -353,9 +353,9 @@ void Replacer<CharTraitsT>::search(const char *text, const int textLength,
 		checkCountOfSearches = true;
 	}
 
-	for(CharTraitsT::regex_iterator_type it(start, end, r, getMatchFlags(flags)); it != iteratorEnd; ++it)
+	for(typename CharTraitsT::regex_iterator_type it(start, end, r, getMatchFlags(flags)); it != iteratorEnd; ++it)
 	{
-		boost::match_results<CharTraitsT::text_iterator_type> boost_match_results(*it);
+		boost::match_results<typename CharTraitsT::text_iterator_type> boost_match_results(*it);
 
 		match.setMatchResults(&boost_match_results);
 		bool shouldContinue = resultHandler(text, &match, resultHandlerState);

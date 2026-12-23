@@ -31,7 +31,7 @@ static unsigned int _toUtf8(const ConstString<U32> u32source, U8* u8destination 
 			u8_length += 1;
 			continue;
 		}
-		unsigned int c = unsigned int(u32c);
+		unsigned int c = (unsigned int)(u32c);
 		const unsigned int u8_character_length = 
 			(c <     0x80) ? 1 :
 			(c <    0x800) ? 2 :

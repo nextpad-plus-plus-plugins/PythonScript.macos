@@ -12,54 +12,46 @@ HelpController::HelpController(HWND hNotepad, HWND hScintilla)
 {
 }
 
+extern "C" void nppMacOpenURL(const char *url);   // MacShimSupport.mm
+
 void HelpController::callHelp()
 {
-	std::wstring helpFile = getFilename();
+	tstring helpFile = getFilename();
 	if (helpFile.empty())
 	{
-		helpFile = L"http://npppythonscript.sourceforge.net/docs/";
-		helpFile.append(WcharMbcsConverter::char2tchar(PYSCR_VERSION_STRING).get());
-		::ShellExecute(m_hNotepad, L"open", helpFile.c_str(), NULL, NULL, SW_SHOWNORMAL);
+		// No bundled docs: the upstream project's online documentation.
+		tstring url = _T("http://npppythonscript.sourceforge.net/docs/");
+		url.append(PYSCR_VERSION_STRING);
+		nppMacOpenURL(url.c_str());
 	}
 	else
 	{
-		TCHAR *pszOut = NULL;
-		DWORD cchOUT = 0;
-		HRESULT res = ::AssocQueryString(ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_EXECUTABLE, L".html", NULL, pszOut, &cchOUT);
-		if (res == S_FALSE)
-		{
-			pszOut = new TCHAR[cchOUT];
-			::AssocQueryString(ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_EXECUTABLE, L".html", NULL, pszOut, &cchOUT);
-
-			helpFile.insert(0, L"\"file://");
-			helpFile.append(L"\\");
-			std::wstring topicUrl = getTopicUrl();
-			helpFile.append((topicUrl == L"") ? L"index.html" : topicUrl);
-			helpFile.append(L"\"");
-			::ShellExecute(m_hNotepad, L"open", pszOut, helpFile.c_str(), NULL, SW_SHOWNORMAL);
-
-			delete [] pszOut;
-		}
+		tstring url = _T("file://");
+		url.append(helpFile);
+		url.append(_T("/"));
+		tstring topicUrl = getTopicUrl();
+		url.append(topicUrl.empty() ? _T("index.html") : topicUrl.c_str());
+		nppMacOpenURL(url.c_str());
 	}
 }
 
-std::wstring HelpController::getFilename()
+tstring HelpController::getFilename()
 {
 	TCHAR helpPath[MAX_PATH]{};
-	::SendMessage(m_hNotepad, NPPM_GETNPPDIRECTORY, MAX_PATH, reinterpret_cast<LPARAM>(helpPath));
-	_tcscat_s(helpPath, MAX_PATH, _T("\\plugins\\PythonScript\\doc"));
+	::SendMessage(m_hNotepad, NPPM_GETPLUGINHOMEPATH, MAX_PATH, reinterpret_cast<LPARAM>(helpPath));
+	_tcscat_s(helpPath, MAX_PATH, _T("/PythonScript/doc"));
 
 	if (::PathFileExists(helpPath))
 	{
-		return std::wstring(helpPath);
+		return tstring(helpPath);
 	}
 	else
 	{
-		return std::wstring();
+		return tstring();
 	}
 }
 
-std::wstring HelpController::getTopicUrl()
+tstring HelpController::getTopicUrl()
 {
 	size_t length = (size_t)SendMessage(m_hScintilla, SCI_GETCURLINE, 0, 0);
 	char *buffer = new char[length + 1];
@@ -142,5 +134,5 @@ std::wstring HelpController::getTopicUrl()
 
 	delete[] buffer;
 
-	return WcharMbcsConverter::char2tchar(url.c_str()).get();
+	return url;
 }

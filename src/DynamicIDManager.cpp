@@ -1,5 +1,6 @@
 
 #include "stdafx.h"
+#include <stdexcept>
 
 #include "DynamicIDManager.h"
 #include "IDAllocator.h"
@@ -90,7 +91,7 @@ DynamicIDManager& DynamicIDManager::operator++()
 				--m_current;
 				if (m_nextID >= (m_current->first + m_current->second))
 				{
-					throw std::exception("Out of IDs");
+					throw std::runtime_error("Out of IDs");
 				}
 				else
 				{

@@ -49,7 +49,7 @@ private:
 class PythonHandler : public PyProducerConsumer<RunScriptArgs>
 {
 public:
-	PythonHandler::PythonHandler(TCHAR *pluginsDir, TCHAR *configDir, HINSTANCE hInst, HWND nppHandle, HWND scintilla1Handle, HWND scintilla2Handle, boost::shared_ptr<PythonConsole> pythonConsole);
+	PythonHandler(TCHAR *pluginsDir, TCHAR *configDir, HINSTANCE hInst, HWND nppHandle, HWND scintilla1Handle, HWND scintilla2Handle, boost::shared_ptr<PythonConsole> pythonConsole);
 	~PythonHandler();
 
 	bool runScript(const TCHAR *filename, bool synchronous = false, bool allowQueuing = false, HANDLE completedEvent = NULL, bool isStatement = false);
@@ -65,7 +65,7 @@ public:
 
 	PyThreadState* getMainThreadState() { return mp_mainThreadState; };
 
-	DWORD getExecutingThreadID() { return getConsumerThreadID(); };
+	unsigned long getExecutingThreadID() { return getConsumerThreadID(); };
 
 
 protected:

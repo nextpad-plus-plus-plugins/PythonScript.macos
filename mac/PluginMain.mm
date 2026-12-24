@@ -313,7 +313,7 @@ static void doAbout()
 		a.informativeText = [NSString stringWithFormat:
 			@"Python %s embedded in Nextpad++.\n\n"
 			@"Original Windows plugin by Dave Brotherstone.\n"
-			@"macOS port for Nextpad++.\n\nLicense: GPL-2.0",
+			@"macOS port for Nextpad++, plugin v" @PYSCR_MAC_VERSION_STR @".\n\nLicense: GPL-2.0",
 			g_initialised ? Py_GetVersion() : "3.14 (lazy — not started yet)"];
 		[a addButtonWithTitle:@"OK"];
 		[a addButtonWithTitle:@"Visit GitHub"];

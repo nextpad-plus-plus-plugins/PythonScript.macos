@@ -49,6 +49,8 @@ public:
 	void runStatement();
 	void stopStatement();
 	void historyAdd(const char *line);
+	void inputModified();            // grow/shrink the input (1..8 lines)
+	bool historyMove(int direction); // -1 older, +1 newer; false = not applicable
 
 	NppData m_nppData;
 
@@ -65,16 +67,19 @@ private:
 	bool m_runButtonIsRun;
 	uint64_t m_panelHandle;               // docking handle
 
-	// Objective-C pieces, type-erased (NSView*, ScintillaView*, NSComboBox*,
+	// Objective-C pieces, type-erased (NSView*, ScintillaView*,
 	// NSTextField*, NSButton*, target object).
 	void *m_panelView;
 	void *m_outputView;
-	void *m_inputCombo;
+	void *m_inputView;        // ScintillaView: multi-line, python-lexed
+	void *m_inputHeight;      // NSLayoutConstraint, grows 1..8 lines
+	void *m_keyMonitor;       // NSEvent local monitor (Return/Up/Down)
 	void *m_promptLabel;
 	void *m_runButton;
 	void *m_objcTarget;
 
 	std::vector<std::string> m_history;
+	size_t m_historyPos;
 	// Output written before the panel exists (buffered, flushed on create).
 	std::vector<std::pair<int, std::string> > m_pending;
 

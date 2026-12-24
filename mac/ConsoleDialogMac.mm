@@ -60,19 +60,18 @@ constexpr int kStyleError = 38;   // tracebacks / stderr (red by default)
 - (void)viewDidMoveToWindow { [super viewDidMoveToWindow]; [self reportVisibility]; }
 @end
 
-@interface PSConsoleTarget : NSObject <NSComboBoxDelegate, NSControlTextEditingDelegate>
+@interface PSConsoleTarget : NSObject
 @property (nonatomic, assign) NppPythonScript::ConsoleDialog *owner;
 @end
 @implementation PSConsoleTarget
 - (void)runClicked:(id)sender {
     if (self.owner) self.owner->runStatement();
 }
-- (BOOL)control:(NSControl *)control textView:(NSTextView *)tv doCommandBySelector:(SEL)sel {
-    if (sel == @selector(insertNewline:)) {
-        if (self.owner) self.owner->runStatement();
-        return YES;
-    }
-    return NO;
+// ScintillaView delegate (informal): the input grows with its content.
+- (void)notification:(SCNotification *)scn {
+    if (!self.owner) return;
+    if (scn->nmhdr.code == SCN_MODIFIED && scn->linesAdded != 0)
+        self.owner->inputModified();
 }
 @end
 
@@ -89,10 +88,13 @@ ConsoleDialog::ConsoleDialog()
       m_panelHandle(0),
       m_panelView(NULL),
       m_outputView(NULL),
-      m_inputCombo(NULL),
+      m_inputView(NULL),
+      m_inputHeight(NULL),
+      m_keyMonitor(NULL),
       m_promptLabel(NULL),
       m_runButton(NULL),
       m_objcTarget(NULL),
+      m_historyPos(0),
       m_colorOutput(false),
       m_userColor(0x008000),      // green-ish default (BGR)
       m_customErrorColor(false),
@@ -111,14 +113,19 @@ ConsoleDialog::~ConsoleDialog()
     runOnMain(^{
         if (m_panelHandle)
             SendMessage(m_nppData._nppHandle, NPPM_DMM_UNREGISTERPANEL, (WPARAM)m_panelHandle, 0);
+        if (m_keyMonitor) {
+            [NSEvent removeMonitor:(__bridge id)m_keyMonitor];
+            CFBridgingRelease(m_keyMonitor);
+        }
         if (m_outputView)  CFBridgingRelease(m_outputView);
-        if (m_inputCombo)  CFBridgingRelease(m_inputCombo);
+        if (m_inputView)   CFBridgingRelease(m_inputView);
+        if (m_inputHeight) CFBridgingRelease(m_inputHeight);
         if (m_promptLabel) CFBridgingRelease(m_promptLabel);
         if (m_runButton)   CFBridgingRelease(m_runButton);
         if (m_objcTarget)  CFBridgingRelease(m_objcTarget);
         if (m_panelView)   CFBridgingRelease(m_panelView);
     });
-    m_panelView = m_outputView = m_inputCombo = m_promptLabel = m_runButton = m_objcTarget = NULL;
+    m_panelView = m_outputView = m_inputView = m_inputHeight = m_keyMonitor = m_promptLabel = m_runButton = m_objcTarget = NULL;
     m_panelHandle = 0;
     m_created = false;
 }
@@ -161,13 +168,11 @@ void ConsoleDialog::createPanel()
                                               weight:NSFontWeightRegular];
     prompt.textColor = [NSColor secondaryLabelColor];
 
-    NSComboBox *input = [[NSComboBox alloc] initWithFrame:NSMakeRect(0, 0, 400, 24)];
-    input.translatesAutoresizingMaskIntoConstraints = NO;
-    input.usesDataSource = NO;
-    input.completes = NO;
-    input.delegate = target;
-    input.font = [NSFont monospacedSystemFontOfSize:[NSFont smallSystemFontSize]
-                                             weight:NSFontWeightRegular];
+    // Multi-line input: a real ScintillaView with python lexing. Return
+    // runs, Shift+Return inserts a newline, Up/Down walk the history while
+    // the input holds a single line. Grows with content up to 8 lines.
+    id input = [[sciClass alloc] initWithFrame:NSMakeRect(0, 0, 400, 23)];
+    [input setTranslatesAutoresizingMaskIntoConstraints:NO];
 
     NSButton *run = [NSButton buttonWithTitle:@"Run" target:target action:@selector(runClicked:)];
     run.translatesAutoresizingMaskIntoConstraints = NO;
@@ -175,6 +180,7 @@ void ConsoleDialog::createPanel()
     run.controlSize = NSControlSizeSmall;
     run.keyEquivalent = @"";
 
+    NSLayoutConstraint *inputHeight = nil;
     PSConsoleContainerView *panel = [[PSConsoleContainerView alloc] initWithFrame:NSMakeRect(0, 0, 600, 280)];
     panel.owner = this;
     [panel addSubview:output];
@@ -186,13 +192,14 @@ void ConsoleDialog::createPanel()
         [[output leadingAnchor] constraintEqualToAnchor:panel.leadingAnchor],
         [[output trailingAnchor] constraintEqualToAnchor:panel.trailingAnchor],
         [prompt.leadingAnchor constraintEqualToAnchor:panel.leadingAnchor constant:6],
-        [prompt.centerYAnchor constraintEqualToAnchor:input.centerYAnchor],
+        [prompt.topAnchor constraintEqualToAnchor:[input topAnchor] constant:3],
         [[input topAnchor] constraintEqualToAnchor:[output bottomAnchor] constant:3],
         [[input leadingAnchor] constraintEqualToAnchor:prompt.trailingAnchor constant:4],
         [[input bottomAnchor] constraintEqualToAnchor:panel.bottomAnchor constant:-3],
+        (inputHeight = [[input heightAnchor] constraintEqualToConstant:23]),
         [run.leadingAnchor constraintEqualToAnchor:[input trailingAnchor] constant:4],
         [run.trailingAnchor constraintEqualToAnchor:panel.trailingAnchor constant:-4],
-        [run.centerYAnchor constraintEqualToAnchor:input.centerYAnchor],
+        [run.bottomAnchor constraintEqualToAnchor:[input bottomAnchor]],
         [run.widthAnchor constraintGreaterThanOrEqualToConstant:52],
     ]];
 
@@ -220,8 +227,85 @@ void ConsoleDialog::createPanel()
         sv.autohidesScrollers = YES;
     }
 
+    // Input configuration: python-lexed (host NPPM_CREATELEXER; 0 on hosts
+    // without it — the input then stays plain), single-line look until the
+    // content grows.
+    auto sendIn = ^sptr_t(unsigned int m, uptr_t w, sptr_t l) {
+        return [input message:m wParam:w lParam:l];
+    };
+    sendIn(SCI_SETCODEPAGE, SC_CP_UTF8, 0);
+    sendIn(SCI_STYLESETFONT, STYLE_DEFAULT, (sptr_t)"Menlo");
+    sendIn(SCI_STYLESETSIZE, STYLE_DEFAULT, 11);
+    sendIn(SCI_STYLECLEARALL, 0, 0);
+    sendIn(SCI_SETMARGINWIDTHN, 0, 0);
+    sendIn(SCI_SETMARGINWIDTHN, 1, 0);
+    sendIn(SCI_SETMARGINWIDTHN, 2, 0);
+    sendIn(SCI_SETHSCROLLBAR, 0, 0);
+    sendIn(SCI_SETVSCROLLBAR, 0, 0);
+    intptr_t pyLexer = SendMessage(m_nppData._nppHandle, NPPM_CREATELEXER, 0, (LPARAM)"python");
+    if (pyLexer) {
+        sendIn(SCI_SETILEXER, 0, (sptr_t)pyLexer);
+        sendIn(SCI_SETKEYWORDS, 0, (sptr_t)
+            "False None True and as assert async await break class continue def del elif else "
+            "except finally for from global if import in is lambda nonlocal not or pass raise "
+            "return try while with yield match case");
+        // Minimal python palette (BGR), matching classic defaults.
+        const struct { int style; int fore; int bold; } kPyStyles[] = {
+            { 1,  0x008000, 0 },  // comment
+            { 12, 0x008000, 0 },  // comment block
+            { 2,  0x808000, 0 },  // number
+            { 3,  0x808080, 0 },  // string
+            { 4,  0x808080, 0 },  // character
+            { 6,  0x808080, 0 },  // triple
+            { 7,  0x808080, 0 },  // triple double
+            { 5,  0xFF0000, 1 },  // keyword
+            { 14, 0xFF0000, 1 },  // keyword 2
+            { 15, 0x0080FF, 0 },  // decorator
+        };
+        for (auto &st : kPyStyles) {
+            sendIn(SCI_STYLESETFONT, (uptr_t)st.style, (sptr_t)"Menlo");
+            sendIn(SCI_STYLESETSIZE, (uptr_t)st.style, 11);
+            sendIn(SCI_STYLESETFORE, (uptr_t)st.style, st.fore);
+            if (st.bold) sendIn(SCI_STYLESETBOLD, (uptr_t)st.style, 1);
+        }
+    }
+    if ([input respondsToSelector:@selector(scrollView)]) {
+        NSScrollView *sv = [input scrollView];
+        sv.scrollerStyle = NSScrollerStyleLegacy;
+        sv.autohidesScrollers = YES;
+    }
+    if ([input respondsToSelector:@selector(setDelegate:)])
+        [input performSelector:@selector(setDelegate:) withObject:target];
+
+    // Return runs (Shift+Return inserts a newline); Up/Down recall history
+    // while the input is a single line; the autocompletion list, when
+    // active, keeps all three keys.
+    id monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
+                                                       handler:^NSEvent *(NSEvent *ev) {
+        NSView *fr = (NSView *)[[input window] firstResponder];
+        if (![fr isKindOfClass:[NSView class]] || ![fr isDescendantOf:(NSView *)input])
+            return ev;
+        if ([input message:SCI_AUTOCACTIVE wParam:0 lParam:0])
+            return ev;
+        switch (ev.keyCode) {
+            case 36:   // Return
+            case 76:   // keypad Enter
+                if (ev.modifierFlags & NSEventModifierFlagShift) return ev;
+                this->runStatement();
+                return nil;
+            case 126:  // Up
+                return this->historyMove(-1) ? nil : ev;
+            case 125:  // Down
+                return this->historyMove(+1) ? nil : ev;
+            default:
+                return ev;
+        }
+    }];
+
     m_outputView  = (void *)CFBridgingRetain(output);
-    m_inputCombo  = (void *)CFBridgingRetain(input);
+    m_inputView   = (void *)CFBridgingRetain(input);
+    m_inputHeight = (void *)CFBridgingRetain(inputHeight);
+    m_keyMonitor  = (void *)CFBridgingRetain(monitor);
     m_promptLabel = (void *)CFBridgingRetain(prompt);
     m_runButton   = (void *)CFBridgingRetain(run);
     m_objcTarget  = (void *)CFBridgingRetain(target);
@@ -329,9 +413,9 @@ void ConsoleDialog::setPrompt(std::string prompt)
 
 void ConsoleDialog::giveInputFocus()
 {
-    if (!m_inputCombo) return;
+    if (!m_inputView) return;
     dispatch_async(dispatch_get_main_queue(), ^{
-        NSComboBox *input = (__bridge NSComboBox *)m_inputCombo;
+        NSView *input = (__bridge NSView *)m_inputView;
         if (input.window) [input.window makeFirstResponder:input];
     });
 }
@@ -348,37 +432,91 @@ void ConsoleDialog::runEnabled(bool enabled)
 void ConsoleDialog::historyAdd(const char *line)
 {
     if (!line || !*line) return;
-    if (!m_history.empty() && m_history.back() == line) return;
-    m_history.push_back(line);
-    if (!m_inputCombo) return;
-    NSString *s = [NSString stringWithUTF8String:line] ?: @"";
-    dispatch_async(dispatch_get_main_queue(), ^{
-        NSComboBox *input = (__bridge NSComboBox *)m_inputCombo;
-        // Newest first in the dropdown, no duplicates.
-        [input removeItemWithObjectValue:s];
-        [input insertItemWithObjectValue:s atIndex:0];
-        while (input.numberOfItems > 50)
-            [input removeItemAtIndex:input.numberOfItems - 1];
-    });
+    if (m_history.empty() || m_history.back() != line)
+        m_history.push_back(line);
+    if (m_history.size() > 50)
+        m_history.erase(m_history.begin());
+    m_historyPos = m_history.size();   // reset to "after the newest"
+}
+
+void ConsoleDialog::inputModified()
+{
+    // Main thread (Scintilla delegate). Grow/shrink between 1 and 8 lines.
+    if (!m_inputView || !m_inputHeight) return;
+    id input = (__bridge id)m_inputView;
+    sptr_t lines = [input message:SCI_GETLINECOUNT wParam:0 lParam:0];
+    if (lines > 8) lines = 8;
+    if (lines < 1) lines = 1;
+    sptr_t lineH = [input message:SCI_TEXTHEIGHT wParam:1 lParam:0];
+    NSLayoutConstraint *c = (__bridge NSLayoutConstraint *)m_inputHeight;
+    CGFloat wanted = lines * lineH + 6;
+    if (c.constant != wanted) c.constant = wanted;
+    [input message:SCI_SETVSCROLLBAR wParam:(lines >= 8) lParam:0];
+}
+
+bool ConsoleDialog::historyMove(int direction)
+{
+    // Main thread (key monitor). Only when the input holds a single line —
+    // in a multi-line block the arrows must navigate the text.
+    if (!m_inputView || m_history.empty()) return false;
+    id input = (__bridge id)m_inputView;
+    if ([input message:SCI_GETLINECOUNT wParam:0 lParam:0] > 1) return false;
+
+    if (direction < 0) {
+        if (m_historyPos == 0) return true;   // at the oldest: swallow the key
+        --m_historyPos;
+    } else {
+        if (m_historyPos >= m_history.size()) return true;
+        ++m_historyPos;
+    }
+    std::string text = (m_historyPos < m_history.size()) ? m_history[m_historyPos] : std::string();
+    [input message:SCI_SETTEXT wParam:0 lParam:(sptr_t)text.c_str()];
+    [input message:SCI_DOCUMENTEND wParam:0 lParam:0];
+    [input message:SCI_EMPTYUNDOBUFFER wParam:0 lParam:0];
+    inputModified();
+    return true;
 }
 
 void ConsoleDialog::runStatement()
 {
     // Main thread (UI action).
     if (!m_runButtonIsRun) { stopStatement(); return; }
-    if (!m_inputCombo || !m_console) return;
+    if (!m_inputView || !m_console) return;
 
-    NSComboBox *input = (__bridge NSComboBox *)m_inputCombo;
-    std::string statement = input.stringValue.UTF8String ?: "";
+    id input = (__bridge id)m_inputView;
+    sptr_t length = [input message:SCI_GETLENGTH wParam:0 lParam:0];
+    std::string statement((size_t)length, '\0');
+    if (length)
+        [input message:SCI_GETTEXT wParam:(uptr_t)(length + 1) lParam:(sptr_t)&statement[0]];
+    // Normalize line endings.
+    statement.erase(std::remove(statement.begin(), statement.end(), '\r'), statement.end());
 
-    // Echo "<prompt><statement>\n" into the output, like the Windows console.
-    std::string echo = m_currentPrompt + statement + "\n";
+    // Echo with per-line prompts, then feed the interpreter line by line —
+    // exactly what typing the lines into the REPL would do, so compound
+    // statements and pasted blocks behave identically.
+    std::vector<std::string> lines;
+    size_t start = 0;
+    for (;;) {
+        size_t nl = statement.find('\n', start);
+        if (nl == std::string::npos) { lines.push_back(statement.substr(start)); break; }
+        lines.push_back(statement.substr(start, nl - start));
+        start = nl + 1;
+    }
+
+    std::string echo;
+    for (size_t i = 0; i < lines.size(); ++i)
+        echo += (i == 0 ? m_currentPrompt : m_continuePrompt) + lines[i] + "\n";
     writeCmdText(echo.size(), echo.c_str());
 
-    historyAdd(statement.c_str());
-    input.stringValue = @"";
+    if (!statement.empty())
+        historyAdd(statement.c_str());
 
-    m_console->runStatement(statement.c_str());
+    [input message:SCI_CLEARALL wParam:0 lParam:0];
+    [input message:SCI_EMPTYUNDOBUFFER wParam:0 lParam:0];
+    inputModified();
+
+    for (const std::string &line : lines)
+        m_console->runStatement(line.c_str());
 }
 
 void ConsoleDialog::stopStatement()

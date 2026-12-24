@@ -34,6 +34,7 @@ public:
 	void hideDialog();
 
 	void message(const char *msg);
+	void applyTheme();
 	void writeText(boost::python::object text);
 	void writeError(boost::python::object text);
 	void clear();

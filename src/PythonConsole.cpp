@@ -164,6 +164,12 @@ void PythonConsole::hideDialog()
 	}
 }
 
+void PythonConsole::applyTheme()
+{
+	if (mp_consoleDlg)
+		mp_consoleDlg->applyTheme();
+}
+
 void PythonConsole::message(const char *msg)
 {
 	assert(mp_consoleDlg);

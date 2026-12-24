@@ -208,12 +208,6 @@ void ConsoleDialog::createPanel()
         return [output message:m wParam:w lParam:l];
     };
     send(SCI_SETCODEPAGE, SC_CP_UTF8, 0);
-    send(SCI_STYLESETFONT, STYLE_DEFAULT, (sptr_t)"Menlo");
-    send(SCI_STYLESETSIZE, STYLE_DEFAULT, 11);
-    send(SCI_STYLECLEARALL, 0, 0);
-    send(SCI_STYLESETFORE, kStyleCmd, 0x808080);                       // grey echo
-    send(SCI_STYLESETFORE, kStyleRun, m_colorOutput ? m_userColor : 0x000000);
-    send(SCI_STYLESETFORE, kStyleError, m_customErrorColor ? m_errorColor : 0x0000FF);
     send(SCI_SETWRAPMODE, SC_WRAP_WORD, 0);
     send(SCI_SETHSCROLLBAR, 0, 0);
     send(SCI_SETMARGINWIDTHN, 0, 0);
@@ -234,9 +228,6 @@ void ConsoleDialog::createPanel()
         return [input message:m wParam:w lParam:l];
     };
     sendIn(SCI_SETCODEPAGE, SC_CP_UTF8, 0);
-    sendIn(SCI_STYLESETFONT, STYLE_DEFAULT, (sptr_t)"Menlo");
-    sendIn(SCI_STYLESETSIZE, STYLE_DEFAULT, 11);
-    sendIn(SCI_STYLECLEARALL, 0, 0);
     sendIn(SCI_SETMARGINWIDTHN, 0, 0);
     sendIn(SCI_SETMARGINWIDTHN, 1, 0);
     sendIn(SCI_SETMARGINWIDTHN, 2, 0);
@@ -249,25 +240,6 @@ void ConsoleDialog::createPanel()
             "False None True and as assert async await break class continue def del elif else "
             "except finally for from global if import in is lambda nonlocal not or pass raise "
             "return try while with yield match case");
-        // Minimal python palette (BGR), matching classic defaults.
-        const struct { int style; int fore; int bold; } kPyStyles[] = {
-            { 1,  0x008000, 0 },  // comment
-            { 12, 0x008000, 0 },  // comment block
-            { 2,  0x808000, 0 },  // number
-            { 3,  0x808080, 0 },  // string
-            { 4,  0x808080, 0 },  // character
-            { 6,  0x808080, 0 },  // triple
-            { 7,  0x808080, 0 },  // triple double
-            { 5,  0xFF0000, 1 },  // keyword
-            { 14, 0xFF0000, 1 },  // keyword 2
-            { 15, 0x0080FF, 0 },  // decorator
-        };
-        for (auto &st : kPyStyles) {
-            sendIn(SCI_STYLESETFONT, (uptr_t)st.style, (sptr_t)"Menlo");
-            sendIn(SCI_STYLESETSIZE, (uptr_t)st.style, 11);
-            sendIn(SCI_STYLESETFORE, (uptr_t)st.style, st.fore);
-            if (st.bold) sendIn(SCI_STYLESETBOLD, (uptr_t)st.style, 1);
-        }
     }
     if ([input respondsToSelector:@selector(scrollView)]) {
         NSScrollView *sv = [input scrollView];
@@ -313,26 +285,104 @@ void ConsoleDialog::createPanel()
 
     nppMacRegisterSciView(m_outputView);
 
-    // Windows-named docking registration: bottom by default, with
-    // visible-at-quit restore metadata (dlgID = "Show Console" FuncItem).
-    tTbData data{};
-    data.hClient = (__bridge void *)panel;
-    data.pszName = "Python";
-    data.dlgID = 1;                       // FuncItem index of Show Console
-    data.uMask = DWS_DF_CONT_BOTTOM;
-    data.pszModuleName = "PythonScript";
-    intptr_t handle = SendMessage(m_nppData._nppHandle, NPPM_DMMREGASDCKDLG, 0, (LPARAM)&data);
-    if (handle > 0) m_panelHandle = (uint64_t)handle;
+    // Fleet-standard docking registration (same as Finder/LuaScript/
+    // Markdown Panel): NPPM_DMM_REGISTERPANEL with the panel title, plus
+    // NPPM_DMM_SETPANELINFO restore metadata (dlgID = "Show Console"
+    // FuncItem). No dock-side hint — the host's remembered-side mechanism
+    // owns the side (first run opens right, like every other plugin panel).
+    intptr_t handle = SendMessage(m_nppData._nppHandle, NPPM_DMM_REGISTERPANEL,
+                                  (WPARAM)(__bridge void *)panel, (LPARAM)"Python");
+    if (handle > 0) {
+        m_panelHandle = (uint64_t)handle;
+        NppPanelInfo info;
+        info.moduleName = "PythonScript";
+        info.cmdIndex   = 1;              // FuncItem index of Show Console
+        SendMessage(m_nppData._nppHandle, NPPM_DMM_SETPANELINFO,
+                    (WPARAM)m_panelHandle, (LPARAM)&info);
+    }
 
     m_created = (m_panelHandle != 0);
     NSLog(@"[PythonScript] console panel %s (handle %llu)",
           m_created ? "registered" : "REGISTRATION FAILED", (unsigned long long)m_panelHandle);
+
+    // Style both views from the host's current editor theme (light/dark).
+    applyTheme();
 
     // Flush anything written before the panel existed.
     for (auto &p : m_pending)
         appendWithStyle(p.first, p.second.size(), p.second.c_str());
     m_pending.clear();
 }
+
+void ConsoleDialog::applyTheme()
+{
+    if (!m_outputView || !m_inputView) return;
+    runOnMain(^{
+        // The host's editor default colors follow the active theme (and the
+        // light/dark flip); chrome-level dark state picks the palettes.
+        bool dark = SendMessage(m_nppData._nppHandle, NPPM_ISDARKMODEENABLED, 0, 0) != 0;
+        int fore = (int)SendMessage(m_nppData._nppHandle, NPPM_GETEDITORDEFAULTFOREGROUNDCOLOR, 0, 0);
+        int back = (int)SendMessage(m_nppData._nppHandle, NPPM_GETEDITORDEFAULTBACKGROUNDCOLOR, 0, 0);
+
+        id views[2] = { (__bridge id)m_outputView, (__bridge id)m_inputView };
+        for (id v : views) {
+            auto send = ^sptr_t(unsigned int m, uptr_t w, sptr_t l) {
+                return [v message:m wParam:w lParam:l];
+            };
+            send(SCI_STYLESETFONT, STYLE_DEFAULT, (sptr_t)"Menlo");
+            send(SCI_STYLESETSIZE, STYLE_DEFAULT, 11);
+            send(SCI_STYLESETFORE, STYLE_DEFAULT, fore);
+            send(SCI_STYLESETBACK, STYLE_DEFAULT, back);
+            send(SCI_STYLECLEARALL, 0, 0);
+            send(SCI_SETCARETFORE, (uptr_t)fore, 0);
+            send(SCI_SETSELBACK, 1, dark ? 0x585858 : 0xE0E0E0);
+        }
+
+        // Output console styles.
+        auto out = ^sptr_t(unsigned int m, uptr_t w, sptr_t l) {
+            return [(__bridge id)m_outputView message:m wParam:w lParam:l];
+        };
+        out(SCI_STYLESETFORE, kStyleCmd, dark ? 0x9B9B9B : 0x808080);      // echo
+        out(SCI_STYLESETFORE, kStyleRun, m_colorOutput ? m_userColor
+                                                       : (dark ? 0xD0D0D0 : 0x000000));
+        out(SCI_STYLESETFORE, kStyleError, m_customErrorColor ? m_errorColor
+                                                              : (dark ? 0x5050FF : 0x0000FF));
+
+        // Input python palette (BGR), light = classic N++, dark = VS-dark-ish.
+        struct PS { int style; int light; int dark; int bold; };
+        static const PS kPyStyles[] = {
+            { 1,  0x008000, 0x55996A, 0 },  // comment
+            { 12, 0x008000, 0x55996A, 0 },  // comment block
+            { 2,  0x808000, 0xA8CEB5, 0 },  // number
+            { 3,  0x808080, 0x7891CE, 0 },  // string
+            { 4,  0x808080, 0x7891CE, 0 },  // character
+            { 6,  0x808080, 0x7891CE, 0 },  // triple
+            { 7,  0x808080, 0x7891CE, 0 },  // triple double
+            { 5,  0xFF0000, 0xD69C56, 1 },  // keyword
+            { 14, 0xFF0000, 0xD69C56, 1 },  // keyword 2
+            { 15, 0x0080FF, 0xAADCDC, 0 },  // decorator
+        };
+        auto in = ^sptr_t(unsigned int m, uptr_t w, sptr_t l) {
+            return [(__bridge id)m_inputView message:m wParam:w lParam:l];
+        };
+        for (const PS &st : kPyStyles) {
+            in(SCI_STYLESETFONT, (uptr_t)st.style, (sptr_t)"Menlo");
+            in(SCI_STYLESETSIZE, (uptr_t)st.style, 11);
+            in(SCI_STYLESETFORE, (uptr_t)st.style, dark ? st.dark : st.light);
+            in(SCI_STYLESETBACK, (uptr_t)st.style, back);
+            if (st.bold) in(SCI_STYLESETBOLD, (uptr_t)st.style, 1);
+        }
+
+        // The container shows through in the small gaps between the views.
+        NSView *panel = (__bridge NSView *)m_panelView;
+        panel.wantsLayer = YES;
+        panel.layer.backgroundColor = [NSColor colorWithSRGBRed:((back) & 0xFF) / 255.0
+                                                          green:((back >> 8) & 0xFF) / 255.0
+                                                           blue:((back >> 16) & 0xFF) / 255.0
+                                                          alpha:1.0].CGColor;
+    });
+}
+
 
 HWND ConsoleDialog::getScintillaHwnd()
 {

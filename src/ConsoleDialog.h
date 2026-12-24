@@ -52,6 +52,11 @@ public:
 	void inputModified();            // grow/shrink the input (1..8 lines)
 	bool historyMove(int direction); // -1 older, +1 newer; false = not applicable
 
+	// Re-style output/input from the host's current editor theme (light or
+	// dark). Called at creation and on NPPN_WORDSTYLESUPDATED /
+	// NPPN_DARKMODECHANGED.
+	void applyTheme();
+
 	NppData m_nppData;
 
 private:

@@ -231,6 +231,13 @@ extern "C" NPP_EXPORT void beNotified(SCNotification *notifyCode)
 			registerToolbarIcons();
 			break;
 
+		case NPPN_WORDSTYLESUPDATED:
+		case NPPN_DARKMODECHANGED:
+			// Keep the console on the host's current editor theme.
+			if (g_console)
+				g_console->applyTheme();
+			break;
+
 		default:
 			break;
 	}
